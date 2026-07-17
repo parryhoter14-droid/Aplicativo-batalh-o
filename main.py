@@ -54,21 +54,25 @@ def obter_militar_mais_folgado(graduacao, tipo_escala):
     hoje = datetime.now()
     
     for mil in efetivo:
-        nome, num = mil
-        cursor.execute("""
-            SELECT data_servico FROM historico_servicos 
-            WHERE militar_nome = ? AND tipo_escala = ? AND tipo_alteracao != 'PERMUTA'
-            ORDER BY data_servico DESC LIMIT 1
-        """, (nome, tipo_escala))
-        ultimo = cursor.fetchone()
-        
-        if ultimo:
-            data_ultimo = datetime.strptime(ultimo[0], "%Y-%m-%d")
-            dias_folga = (hoje - data_ultimo).days
-        else:
-            dias_folga = 999
+            nome, num = mil
+            cursor.execute("""
+                SELECT data_servico FROM historico_servicos 
+                WHERE militar_nome = ? AND LOWER(tipo_escala) = LOWER(?) AND tipo_alteracao != 'PERMUTA'
+                ORDER BY data_servico DESC LIMIT 1
+            """, (nome, tipo_escala))
+            ultimo = cursor.fetchone()
             
-        lista_folga.append({"nome": nome, "numero": num, "dias_folga": dias_folga})
+            if ultimo:
+                data_str = ultimo[0] if isinstance(ultimo, tuple) else ultimo
+                data_ultimo = datetime.strptime(data_str, "%Y-%m-%d")
+                # Zera as horas de ambas as datas para o cálculo de dias ser exato
+                hoje_zero = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+                dias_folga = (hoje_zero - data_ultimo).days
+            else:
+                dias_folga = 999
+                
+            lista_folga.append({"nome": nome, "numero": num, "dias_folga": dias_folga})
+
         
     conexao.close()
     return sorted(lista_folga, key=lambda x: (x["dias_folga"], x["numero"]), reverse=True)
@@ -122,6 +126,8 @@ class AppEscala:
                 # --- CRIAÇÃO DO SISTEMA DE ABAS DO WINDOWS ---
         self.notebook = ttk.Notebook(root)
         self.notebook.pack(fill=tk.BOTH, expand=True)
+        self.notebook.bind("<<NotebookTabChanged>>", self.ao_mudar_aba)
+
         
         # Definição dos containers de cada aba
         self.aba_admin = tk.Frame(self.notebook)
@@ -205,6 +211,9 @@ class AppEscala:
         
         btn_escala = tk.Button(frame_direito, text="ESCALAR MILITAR SELECIONADO", bg="#38a169", fg="white", font=("Arial", 11, "bold"), pady=8, command=self.escalar_militar)
         btn_escala.pack(fill=tk.X, pady=5)
+        # Botão Vermelho de Exclusão inserido no painel de controle esquerdo
+        btn_del = tk.Button(frame_esquerdo, text="Remover Militar da Fila", bg="#e53e3e", fg="white", font=("Arial", 10, "bold"), command=self.deletar_militar)
+        btn_del.pack(fill=tk.X, pady=5)
         
         btn_permuta = tk.Button(frame_direito, text="REGISTRAR PERMUTA (TROCA PAGA)", bg="#d69e2e", fg="white", font=("Arial", 11, "bold"), pady=8, command=self.abrir_janela_permuta)
         btn_permuta.pack(fill=tk.X, pady=5)
@@ -270,6 +279,14 @@ class AppEscala:
             tag = " [PRÓXIMO]" if idx == 1 else ""
             folga_txt = "Nunca serviu" if mil['dias_folga'] == 999 else f"{mil['dias_folga']} dias"
             self.tree.insert("", tk.END, values=(f"{idx}º", f"{mil['nome']}{tag}", mil['numero'], folga_txt))
+            
+    def ao_mudar_aba(self, event):
+        # Gatilho: recarrega tanto a fila do administrador quanto o calendário ao alternar as abas
+        if self.notebook.index("current") == 0:
+            self.atualizar_fila()
+        elif self.notebook.index("current") == 1:
+            self.atualizar_calendario_usuario()
+
 
     def cadastrar_militar(self):
         nome = self.ent_nome.get().strip()
@@ -294,6 +311,47 @@ class AppEscala:
         self.ent_num.delete(0, tk.END)
         self.atualizar_fila()
         messagebox.showinfo("Sucesso", "Militar cadastrado com sucesso na Cia!")
+        
+    def deletar_militar(self):
+        # 1. Captura a linha que o administrador selecionou na tabela
+        item_selecionado = self.tree.selection()
+        if not item_selecionado:
+            messagebox.showwarning("Aviso", "Selecione um militar na tabela antes de clicar em Remover!")
+            return
+            
+        valores = self.tree.item(item_selecionado, "values")
+        nome_bruto = valores[1]
+        
+        # Isola o nome puro retirando as tags visuais da fila
+        nome_militar = nome_bruto.replace(" [🏆 PRÓXIMO DA FILA]", "")
+        grad = self.combo_grad.get()
+        escala = self.combo_escala.get()
+        
+        # 2. Caixa de confirmação militar para evitar exclusões por clique acidental
+        confirmar = messagebox.askyesno(
+            "Confirmação de Exclusão", 
+            f"Deseja realmente remover o {grad} {nome_militar} desta escala de forma permanente?"
+        )
+        
+        if confirmar:
+            conexao = sqlite3.connect("escala_batalhao.db")
+            cursor = conexao.cursor()
+            
+            # Remove o militar da tabela de efetivo
+            cursor.execute("""
+                DELETE FROM militares 
+                WHERE nome = ? AND graduacao = ? AND escala_vinculada = ?
+            """, (nome_militar, grad, escala))
+            
+            conexao.commit()
+            conexao.close()
+            
+            messagebox.showinfo("Sucesso", f"✅ {grad} {nome_militar} foi removido com sucesso do efetivo desta escala!")
+            
+            # 3. Força as duas abas a se atualizarem na hora com o militar excluído
+            self.atualizar_fila()
+            self.atualizar_calendario_usuario()
+
 
     def evaluar_nome_limpo(self, texto_bruto):
         # CORREÇÃO AQUI: Remove a tag [PRÓXIMO] do valor lido na tabela de forma segura
